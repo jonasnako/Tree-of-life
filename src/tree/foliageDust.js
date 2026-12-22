@@ -14,7 +14,11 @@
 // Leaves are GPU points drawn as little leaf shapes, coloured by conservation
 // status sampled from the clade's approximate share of threatened species.
 // Detail follows the zoom leaf by leaf: near the camera every leaf draws, far
-// away a shuffled share draws, a little larger.
+// away a shuffled share draws, a little larger. Further out, each clump is
+// also drawn as one soft round stand-in covered in screen-sized micro leaves
+// (one every few pixels, in the clump's mix of greens and autumn colours),
+// cross-faded in as the single leaves thin out, so a distant crown reads as
+// countless leaves at the cost of one sprite per clump.
 import * as THREE from 'three';
 import { createRandom } from '../random.js';
 import { windUniforms, WIND_GLSL } from '../wind.js';
@@ -81,6 +85,7 @@ export function createFoliageDust(branches, branchTex, { budget = 200000 } = {})
 
   const sprigs = [];
   const leaves = [];
+  const clumpList = [];
   masses.forEach((br, m) => {
     const rand = createRandom(`${br.node.id}-clumps`);
     const species = br.node.species;
@@ -106,6 +111,7 @@ export function createFoliageDust(branches, branchTex, { budget = 200000 } = {})
       }
       const clump = { along, centre, radius, subs };
       clumps.push(clump);
+      clumpList.push({ br, along, centre, radius, threat: threat ?? -1, seed: rand() });
       sprigs.push({ br, along, tip: centre, radius: 0.014 * Math.max(0.5, ls) * (0.7 + reach / Math.max(R, 1e-3)) });
     }
     for (let k = 0; k < nLeaves; k++) {
@@ -294,8 +300,100 @@ export function createFoliageDust(branches, branchTex, { budget = 200000 } = {})
   sprigMesh.frustumCulled = false;
   sprigMesh.receiveShadow = true;
 
+  // --- Far stand-ins: one soft sprite of micro leaves per clump.
+  const nc = clumpList.length;
+  const cLocal = new Float32Array(nc * 4);
+  const cMisc = new Float32Array(nc * 4);
+  clumpList.forEach((c, i) => {
+    cLocal.set([c.along, ...c.centre], i * 4);
+    cMisc.set([c.radius, c.threat, c.seed, 0], i * 4);
+  });
+  const cg = new THREE.BufferGeometry();
+  cg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(nc * 3), 3));
+  cg.setAttribute('aBranch', new THREE.BufferAttribute(branchAttr(clumpList), 4));
+  cg.setAttribute('aLocal', new THREE.BufferAttribute(cLocal, 4));
+  cg.setAttribute('aMisc', new THREE.BufferAttribute(cMisc, 4));
+  const farUniforms = { ...uniforms, uSunView: leafLight.uSunView, uPixelRatio: { value: 1 } };
+  const farMaterial = new THREE.ShaderMaterial({
+    uniforms: farUniforms,
+    fog: true,
+    vertexShader: /* glsl */ `
+      attribute vec4 aBranch;
+      attribute vec4 aLocal;
+      attribute vec4 aMisc;
+      uniform float uPointScale;
+      uniform float uLodNear;
+      varying float vFade;
+      varying float vThreat;
+      varying float vSeed;
+      ${WIND_GLSL}
+      ${FRAME_GLSL}
+      #include <fog_pars_vertex>
+      void main() {
+        float open = smoothstep(0.0, 0.08, uNow - aBranch.z) * step(aBranch.z, uNow);
+        vec3 P, T, N, B;
+        float age = twigFrame(aBranch, aLocal.x, open, P, T, N, B);
+        P += (T * aLocal.y + N * aLocal.z + B * aLocal.w) * open;
+        P += windSway(P, age);
+        vec4 mvPosition = modelViewMatrix * vec4(P, 1.0);
+        gl_Position = projectionMatrix * mvPosition;
+        float dist = max(-mvPosition.z, 0.05);
+        // Fades in where the single leaves have thinned out.
+        vFade = smoothstep(uLodNear * 1.1, uLodNear * 2.6, dist) * open;
+        gl_PointSize = aMisc.x * 2.5 * open * uPointScale / dist * step(0.001, vFade);
+        vThreat = aMisc.y;
+        vSeed = aMisc.z;
+        #include <fog_vertex>
+      }`,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uSunView;
+      uniform vec3 uSunColor;
+      varying float vFade;
+      varying float vThreat;
+      varying float vSeed;
+      #include <fog_pars_fragment>
+      float h21(vec2 p) {
+        p = fract(p * vec2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+      }
+      void main() {
+        vec2 c = gl_PointCoord - 0.5;
+        c.y = -c.y;
+        float r = length(c) * 2.0;
+        // A ragged, leafy edge.
+        float ang = atan(c.y, c.x);
+        float edge = 0.86 + 0.08 * sin(ang * 7.0 + vSeed * 40.0) + 0.06 * sin(ang * 13.0 + vSeed * 17.0);
+        if (r > edge) discard;
+        // Dithered cross-fade with the single leaves.
+        if (h21(gl_FragCoord.xy + vSeed) > vFade) discard;
+        // Micro leaves: one per small screen cell, each its own colour.
+        vec2 cell = floor(gl_FragCoord.xy / 2.6);
+        float k = h21(cell + vSeed * 91.0);
+        float k2 = h21(cell * 1.7 + 3.1);
+        vec3 green = mix(vec3(0.12, 0.38, 0.06), vec3(0.32, 0.62, 0.12), k);
+        vec3 col = green;
+        if (vThreat > 0.0 && k2 < vThreat) {
+          col = k2 < vThreat * 0.22 ? vec3(0.78, 0.19, 0.11) : k2 < vThreat * 0.6 ? vec3(0.88, 0.47, 0.13) : vec3(0.89, 0.71, 0.16);
+        } else if (k2 > 0.965) {
+          col = vec3(0.48, 0.35, 0.22); // a dry leaf
+        }
+        // Lit as a round volume; small gaps show the shade inside.
+        vec3 n = vec3(c * 2.0, sqrt(max(0.0, 1.0 - r * r)));
+        float wrap = clamp((dot(n, normalize(uSunView)) + 0.45) / 1.45, 0.0, 1.0);
+        float gap = smoothstep(0.08, 0.2, h21(cell + 7.7));
+        col *= (0.38 + 0.85 * wrap * uSunColor) * mix(0.45, 1.0, gap) * (0.85 + 0.3 * k2);
+        gl_FragColor = vec4(col, 1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+        #include <fog_fragment>
+      }`,
+  });
+  const farPoints = new THREE.Points(cg, farMaterial);
+  farPoints.frustumCulled = false;
+
   const mesh = new THREE.Group();
-  mesh.add(sprigMesh, points);
+  mesh.add(sprigMesh, points, farPoints);
 
   return {
     mesh,

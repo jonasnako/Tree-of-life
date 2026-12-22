@@ -37,6 +37,7 @@ export function createTreeMesh(branches) {
     uCrown: leafLight.uCrown,
     uSnow: { value: 0 },
     uUpView: { value: new THREE.Vector3(0, 1, 0) },
+    uVein: { value: 1 },
     ...windUniforms,
   };
 
@@ -54,7 +55,8 @@ export function createTreeMesh(branches) {
       shader.fragmentShader
         .replace('#include <map_fragment>', COLOR_FRAGMENT)
         .replace('#include <roughnessmap_fragment>', ROUGHNESS_FRAGMENT)
-        .replace('#include <normal_fragment_maps>', BARK_NORMAL_FRAGMENT);
+        .replace('#include <normal_fragment_maps>', BARK_NORMAL_FRAGMENT)
+        .replace('#include <emissivemap_fragment>', VEIN_FRAGMENT);
   };
 
   // Shadows must see the same grown shape.
@@ -75,6 +77,17 @@ export function createTreeMesh(branches) {
     setDepth(depth) {
       uniforms.uNow.value = depth;
     },
+    /**
+     * The path from the trunk to the followed species glows faintly gold,
+     * with pulses of light running along it toward the leaf: a bridge from
+     * the whole tree down to one leaf.
+     */
+    setLineage(lineageBranches) {
+      const line = geometry.attributes.aLine;
+      line.array.fill(0);
+      for (const br of lineageBranches) if (br) line.array.fill(1, br.vStart, br.vStart + br.vCount);
+      line.needsUpdate = true;
+    },
     /** Snow cover 0..1 and the world's up direction in view space. */
     setSnow(amount, upView) {
       uniforms.uSnow.value = amount;
@@ -88,6 +101,9 @@ attribute float aDepth;
 attribute float aRadius;
 attribute float aAngle;
 attribute float aPath;
+attribute float aLine;
+varying float vLine;
+varying float vPath;
 attribute float aBarkR;
 attribute vec2 aBurl;
 attribute vec3 aTangent;
@@ -147,12 +163,21 @@ transformed += windSway(position, age);
 vAge = age;
 vHeight = position.y;
 vGroove = clamp(-off.x * 2.5, 0.0, 1.0);
+vLine = aLine;
+vPath = aPath;
 // Bark lives on the full-grown cylinder, so its pattern stays put (and
 // cracks open) as the wood thickens. Plates are longer than wide.
 vBarkP = vec3(cos(aAngle) * aBarkR * 7.0, sin(aAngle) * aBarkR * 7.0, aPath * 1.3);
 // Cheap ambient occlusion: wood deep in the crown and at the ground sees less sky.
 float crownDist = length(position - uCrown.xyz) / max(uCrown.w, 0.5);
 vWoodAO = mix(0.55, 1.0, smoothstep(0.15, 0.9, crownDist)) * mix(0.6, 1.0, smoothstep(-0.2, 0.7, position.y));
+`;
+
+// The followed lineage: a faint golden vein with pulses flowing toward the leaf.
+const VEIN_FRAGMENT = /* glsl */ `
+#include <emissivemap_fragment>
+float pulse = pow(1.0 - fract(vPath * 0.3 - uTime * 0.55), 10.0);
+totalEmissiveRadiance += vec3(1.0, 0.72, 0.25) * uVein * vLine * (0.05 + 0.55 * pulse);
 `;
 
 const FRAGMENT_HEADER = /* glsl */ `
@@ -173,6 +198,10 @@ uniform vec3 uBarkDark;
 uniform vec3 uBarkPlate;
 uniform vec3 uLichen;
 uniform float uSnow;
+uniform float uTime;
+uniform float uVein;
+varying float vLine;
+varying float vPath;
 uniform vec3 uUpView;
 float barkH;
 
@@ -288,6 +317,7 @@ function buildGeometry(branches) {
   const aPath = new Float32Array(vertexCount);
   const aBarkR = new Float32Array(vertexCount);
   const aBurl = new Float32Array(vertexCount * 2);
+  const aLine = new Float32Array(vertexCount);
   const index = new Uint32Array(indexCount);
   const UP = new THREE.Vector3(0, 1, 0);
   const radial = new THREE.Vector3();
@@ -296,6 +326,7 @@ function buildGeometry(branches) {
   let k = 0;
   for (const br of branches) {
     const base = v;
+    br.vStart = base;
     const m = br.radial;
     const maxR = Math.max(...br.radii);
     const uRepeat = Math.max(1, Math.round(maxR * 5));
@@ -347,6 +378,7 @@ function buildGeometry(branches) {
         v++;
       }
     }
+    br.vCount = v - base;
     for (let i = 0; i < rings - 1; i++) {
       for (let j = 0; j < m; j++) {
         const a = base + i * (m + 1) + j;
@@ -372,6 +404,7 @@ function buildGeometry(branches) {
   geometry.setAttribute('aPath', new THREE.BufferAttribute(aPath, 1));
   geometry.setAttribute('aBarkR', new THREE.BufferAttribute(aBarkR, 1));
   geometry.setAttribute('aBurl', new THREE.BufferAttribute(aBurl, 2));
+  geometry.setAttribute('aLine', new THREE.BufferAttribute(aLine, 1).setUsage(THREE.DynamicDrawUsage));
   geometry.setIndex(new THREE.BufferAttribute(index, 1));
   return geometry;
 }

@@ -22,6 +22,7 @@ import { createFoliageDust } from './tree/foliageDust.js';
 import { windUniforms, windSway } from './wind.js';
 import { imageFor, speciesImage } from './images.js';
 import { createPicker } from './picker.js';
+import { createSignal } from './signal.js';
 import { threatOf } from './tree/status.js';
 
 const RUN_SECONDS = 60; // seed to today at 1×
@@ -59,6 +60,7 @@ function build() {
   leafFall = createLeafFall(branches);
   dust = createFoliageDust(branches, branchTex, DUST_BUDGET);
   scene.add(treeMesh.mesh, leaves.group, leafFall.group, dust.mesh);
+  treeMesh.setLineage(tree.lineage.map((n) => n.branch));
 }
 build();
 
@@ -326,11 +328,29 @@ modeButtons.forEach((b) =>
 );
 setMode(mode);
 
+// "Find": fly to the followed species' leaf (or, before it exists, to the
+// growing tip of its lineage) and open its card.
+const findButton = document.getElementById('find');
+const findLabel = () => `Find ${tree.focusLabel.replace(/^(An?) /, (m) => m.toLowerCase())}`;
+findButton.textContent = findLabel();
+findButton.addEventListener('click', () => {
+  if (clock.ma <= tree.focus.splitMa) {
+    const br = tree.focus.branch;
+    flyTo(() => leafCentre(br, nowDepth(), new THREE.Vector3()), flyDistance({ kind: 'focus' }));
+    showInfo(tree.focus);
+  } else {
+    const node = tree.lineage.findLast((n) => n.branch.depths[0] <= nowDepth()) ?? tree.root;
+    flyTo(() => pointAt(node.branch, nowDepth(), new THREE.Vector3()), 2.5);
+  }
+});
+
 // Pick whose lineage to follow; the replay starts again from the seed.
 const focusSelect = document.getElementById('focus');
 for (const s of tree.showcase) focusSelect.add(new Option(s.label, s.key, false, s.node === tree.focus));
 focusSelect.addEventListener('change', () => {
   setFocus(tree, focusSelect.value);
+  treeMesh.setLineage(tree.lineage.map((n) => n.branch));
+  findButton.textContent = findLabel();
   ui.setEvents(lineageEvents());
   shoots.clear();
   releaseCamera();
@@ -378,6 +398,11 @@ let climateName = '';
 const upView = new THREE.Vector3();
 const focusLeaf = new THREE.Vector3();
 let lastTime = null;
+// The followed leaf sends out a signal: golden rings, visible from anywhere.
+const signal = createSignal();
+scene.add(signal.object);
+const signalAt = new THREE.Vector3();
+
 function frame(time) {
   // Clamp so a background tab or a slow frame never jumps (or reverses) time.
   const dt = lastTime === null ? 0 : Math.min(Math.max((time - lastTime) / 1000, 0), 0.1);
@@ -429,6 +454,9 @@ function frame(time) {
     leafLight.uReveal.value.set(revealAt.x, revealAt.y, revealAt.z, near);
   } else leafLight.uReveal.value.w = 0;
   leafLight.uFocusSample.value = branchTex.start.get(tree.focus.branch) ?? -1;
+  const hasLeaf = clock.ma <= tree.focus.splitMa;
+  if (hasLeaf) leafCentre(tree.focus.branch, now, signalAt);
+  signal.update(signalAt, time / 1000, hasLeaf ? 1 : 0, renderer.getPixelRatio());
   watchShoots();
   updateCallouts(now);
 
